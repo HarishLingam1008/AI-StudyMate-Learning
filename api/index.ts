@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { app } from './app.ts';
+import { app } from '../server/app.ts';
 
 type VercelRequest = IncomingMessage & {
   url?: string;
@@ -12,7 +12,11 @@ function normalizeVercelApiUrl(req: VercelRequest): void {
   const rawUrl = req.url || '/api';
   const parsed = new URL(rawUrl, 'http://localhost');
 
-  if (parsed.pathname === '/api/index' || parsed.pathname === '/api/index.mjs') {
+  if (
+    parsed.pathname === '/api/index' ||
+    parsed.pathname === '/api/index.ts' ||
+    parsed.pathname === '/api/index.js'
+  ) {
     const rewrittenPath = parsed.searchParams.get('__vercel_path');
     parsed.searchParams.delete('__vercel_path');
     const cleanSub = rewrittenPath ? `/${rewrittenPath.replace(/^\/+/, '')}` : '';

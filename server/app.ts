@@ -14,6 +14,7 @@ import {
   getGeminiClient,
   lexicalScore,
   makeCacheKey,
+  runDeduplicated,
   safeParseJson,
   setCached,
   withGeminiRetry,
@@ -77,6 +78,16 @@ function sendApiError(
     error,
     error_code: errorCode,
     ...(extra || {}),
+  });
+}
+
+function sendGeminiError(res: Response, err: GeminiServiceError) {
+  if (err.retryAfterSeconds && err.retryAfterSeconds > 0) {
+    res.setHeader('Retry-After', String(err.retryAfterSeconds));
+  }
+  sendApiError(res, err.status, err.message, err.errorCode, {
+    quotaExhausted: err.quotaExhausted,
+    ...(err.retryAfterSeconds ? { retryAfterSeconds: err.retryAfterSeconds } : {}),
   });
 }
 
@@ -227,7 +238,7 @@ app.post('/api/ocr', async (req, res) => {
     res.json({ success: true, pages: results });
   } catch (err) {
     if (err instanceof GeminiServiceError) {
-      sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
+      sendGeminiError(res, err);
       return;
     }
     sendApiError(res, 500, 'OCR extraction failed.', 'OCR_ERROR');
@@ -254,15 +265,17 @@ app.post('/api/embed', async (req, res) => {
     }
 
     const ai = getGeminiClient();
-    const result = await withGeminiRetry(() =>
-      ai.models.embedContent({
-        model: EMBEDDING_MODEL,
-        contents: parsed.data.texts,
-      })
-    );
-
-    const embeddings = (result.embeddings || []).map((e) => e.values || []);
-    setCached(cacheKey, embeddings);
+    const embeddings = await runDeduplicated(cacheKey, async () => {
+      const result = await withGeminiRetry(() =>
+        ai.models.embedContent({
+          model: EMBEDDING_MODEL,
+          contents: parsed.data.texts,
+        })
+      );
+      const vectors = (result.embeddings || []).map((e) => e.values || []);
+      setCached(cacheKey, vectors);
+      return vectors;
+    });
     res.json({ success: true, embeddings, cached: false, fallbackUsed: false });
   } catch (err) {
     if (err instanceof GeminiServiceError && err.quotaExhausted) {
@@ -365,18 +378,19 @@ app.post('/api/summarize', async (req, res) => {
           : 'Write in clear, precise academic English.';
 
     const ai = getGeminiClient();
-    const interaction = await withGeminiRetry(() =>
-      ai.interactions.create({
-        model: TEXT_MODEL,
-        system_instruction:
-          'You are AI StudyMate, a grounded academic assistant. Strictly base every statement, definition, formula, and citation on the provided document excerpts. Never fabricate facts outside the document. Use clean Markdown formatting (headings, bullet lists, bold key terms). Include page references like (p. 2) where helpful.',
-        input: `Document Title: ${title}\nRequested Mode: ${mode}\nMode Instructions: ${modeGuidance[mode]}\nLanguage: ${langInstruction}\n\nSOURCE EXCERPTS:\n${contextText}`,
-        generation_config: { thinking_level: 'low' },
-        store: false,
-      })
-    );
-
-    const content = (interaction.output_text || '').trim();
+    const content = await runDeduplicated(cacheKey, async () => {
+      const interaction = await withGeminiRetry(() =>
+        ai.interactions.create({
+          model: TEXT_MODEL,
+          system_instruction:
+            'You are AI StudyMate, a grounded academic assistant. Strictly base every statement, definition, formula, and citation on the provided document excerpts. Never fabricate facts outside the document. Use clean Markdown formatting (headings, bullet lists, bold key terms). Include page references like (p. 2) where helpful.',
+          input: `Document Title: ${title}\nRequested Mode: ${mode}\nMode Instructions: ${modeGuidance[mode]}\nLanguage: ${langInstruction}\n\nSOURCE EXCERPTS:\n${contextText}`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        })
+      );
+      return (interaction.output_text || '').trim();
+    });
     if (!content) {
       sendApiError(res, 502, 'The AI model returned an empty summary. Please try again.', 'EMPTY_SUMMARY_RESPONSE');
       return;
@@ -394,6 +408,27 @@ app.post('/api/summarize', async (req, res) => {
     });
   } catch (err) {
     if (err instanceof GeminiServiceError && err.quotaExhausted) {
+      // Preserve a previously cached AI summary if one exists rather than degrading to extractive fallback
+      const docHash = typeof req.body?.docHash === 'string' ? req.body.docHash : '';
+      const mode = typeof req.body?.mode === 'string' ? req.body.mode : '';
+      const language = typeof req.body?.language === 'string' ? req.body.language : '';
+      if (docHash && mode && language) {
+        const prevKey = makeCacheKey('summary', { docHash, mode, language });
+        const prevCached = getCached<{ content: string; sourcePages: number[] }>(prevKey);
+        if (prevCached) {
+          res.status(200).json({
+            success: true,
+            document_id: typeof req.body?.document_id === 'string' ? req.body.document_id : '',
+            summary: prevCached.content,
+            ...prevCached,
+            cached: true,
+            fallbackUsed: false,
+            error_code: 'QUOTA_EXHAUSTED',
+            warning: err.message,
+          });
+          return;
+        }
+      }
       const rawChunks = Array.isArray(req.body?.chunks) ? (req.body.chunks as unknown[]) : [];
       const parsedChunks: Array<{ id: string; page: number; text: string }> = rawChunks
         .filter(
@@ -424,7 +459,7 @@ app.post('/api/summarize', async (req, res) => {
       return;
     }
     if (err instanceof GeminiServiceError) {
-      sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
+      sendGeminiError(res, err);
       return;
     }
     sendApiError(res, 500, 'Summary generation failed.', 'SUMMARY_ERROR');
@@ -551,7 +586,7 @@ app.post('/api/qa', async (req, res) => {
     });
   } catch (err) {
     if (err instanceof GeminiServiceError) {
-      sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
+      sendGeminiError(res, err);
       return;
     }
     sendApiError(res, 500, 'Unable to answer document question right now.', 'QA_ERROR');
@@ -639,7 +674,7 @@ app.post('/api/quiz/generate', async (req, res) => {
     res.json({ success: true, questions: questions.slice(0, count) });
   } catch (err) {
     if (err instanceof GeminiServiceError) {
-      sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
+      sendGeminiError(res, err);
       return;
     }
     sendApiError(res, 500, 'Quiz generation failed.', 'QUIZ_ERROR');
@@ -671,46 +706,51 @@ app.post('/api/flashcards/generate', async (req, res) => {
     }
 
     const ai = getGeminiClient();
-    const interaction = await withGeminiRetry(() =>
-      ai.interactions.create({
-        model: TEXT_MODEL,
-        system_instruction:
-          'Generate concise, high-retention study flashcards. Each front should ask one focused question or name a concept. Each back should give an accurate, crisp answer. Stay grounded strictly in the provided document when sourceType is document.',
-        input: `Title: ${title}\nSource Type: ${sourceType}\nLanguage: ${language}\nCount: ${count}\n\nSOURCE CONTENT:\n${content}`,
-        generation_config: { thinking_level: 'low' },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'array',
-            items: {
-              type: 'object',
-              properties: {
-                front: { type: 'string' },
-                back: { type: 'string' },
-                hint: { type: 'string' },
+    const cards = await runDeduplicated(cacheKey, async () => {
+      const interaction = await withGeminiRetry(() =>
+        ai.interactions.create({
+          model: TEXT_MODEL,
+          system_instruction:
+            'Generate concise, high-retention study flashcards. Each front should ask one focused question or name a concept. Each back should give an accurate, crisp answer. Stay grounded strictly in the provided document when sourceType is document.',
+          input: `Title: ${title}\nSource Type: ${sourceType}\nLanguage: ${language}\nCount: ${count}\n\nSOURCE CONTENT:\n${content}`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  front: { type: 'string' },
+                  back: { type: 'string' },
+                  hint: { type: 'string' },
+                },
+                required: ['front', 'back'],
               },
-              required: ['front', 'back'],
             },
           },
-        },
-      })
-    );
-
-    const cards = safeParseJson<Array<{ front: string; back: string; hint?: string }> | null>(
-      interaction.output_text,
-      null
-    );
-    if (!Array.isArray(cards) || cards.length === 0) {
+        })
+      );
+      const parsedCards = safeParseJson<Array<{ front: string; back: string; hint?: string }> | null>(
+        interaction.output_text,
+        null
+      );
+      if (!Array.isArray(parsedCards) || parsedCards.length === 0) {
+        return null;
+      }
+      setCached(cacheKey, parsedCards);
+      return parsedCards;
+    });
+    if (!cards) {
       sendApiError(res, 502, 'The AI model returned an invalid flashcard format. Please try again.', 'INVALID_MODEL_OUTPUT');
       return;
     }
-    setCached(cacheKey, cards);
     res.json({ success: true, cards: cards.slice(0, count), cached: false });
   } catch (err) {
     if (err instanceof GeminiServiceError) {
-      sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
+      sendGeminiError(res, err);
       return;
     }
     sendApiError(res, 500, 'Flashcard generation failed.', 'FLASHCARD_ERROR');
@@ -729,59 +769,65 @@ app.post('/api/daily-challenge', async (_req, res) => {
     }
 
     const ai = getGeminiClient();
-    const interaction = await withGeminiRetry(() =>
-      ai.interactions.create({
-        model: TEXT_MODEL,
-        system_instruction:
-          'Generate a crisp 5-question cross-subject Daily Knowledge Challenge mixing Science, Computer Science, Mathematics, History/Geography, and Logical Reasoning. Each question must be accurate MCQ with 4 options and a clear explanation.',
-        input: `Date: ${today}\nCreate 5 varied multiple-choice questions for today's Daily Knowledge Challenge.`,
-        generation_config: { thinking_level: 'low' },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              theme: { type: 'string' },
-              questions: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    subject: { type: 'string' },
-                    difficulty: { type: 'string', enum: ['Beginner', 'Intermediate', 'Advanced'] },
-                    question: { type: 'string' },
-                    options: { type: 'array', items: { type: 'string' } },
-                    correctAnswer: { type: 'string' },
-                    explanation: { type: 'string' },
+    const payload = await runDeduplicated(cacheKey, async () => {
+      const interaction = await withGeminiRetry(() =>
+        ai.interactions.create({
+          model: TEXT_MODEL,
+          system_instruction:
+            'Generate a crisp 5-question cross-subject Daily Knowledge Challenge mixing Science, Computer Science, Mathematics, History/Geography, and Logical Reasoning. Each question must be accurate MCQ with 4 options and a clear explanation.',
+          input: `Date: ${today}\nCreate 5 varied multiple-choice questions for today's Daily Knowledge Challenge.`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                theme: { type: 'string' },
+                questions: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      subject: { type: 'string' },
+                      difficulty: { type: 'string', enum: ['Beginner', 'Intermediate', 'Advanced'] },
+                      question: { type: 'string' },
+                      options: { type: 'array', items: { type: 'string' } },
+                      correctAnswer: { type: 'string' },
+                      explanation: { type: 'string' },
+                    },
+                    required: ['subject', 'difficulty', 'question', 'options', 'correctAnswer', 'explanation'],
                   },
-                  required: ['subject', 'difficulty', 'question', 'options', 'correctAnswer', 'explanation'],
                 },
               },
+              required: ['theme', 'questions'],
             },
-            required: ['theme', 'questions'],
           },
-        },
-      })
-    );
+        })
+      );
 
-    const parsed = safeParseJson<{ theme?: string; questions?: unknown[] } | null>(interaction.output_text, null);
-    const questions = parsed && Array.isArray(parsed.questions) ? parsed.questions : [];
-    if (!questions.length) {
+      const parsed = safeParseJson<{ theme?: string; questions?: unknown[] } | null>(interaction.output_text, null);
+      const questions = parsed && Array.isArray(parsed.questions) ? parsed.questions : [];
+      if (!questions.length) {
+        return null;
+      }
+      const nextPayload = {
+        date: today,
+        theme: parsed?.theme || 'Cross-Disciplinary Mastery',
+        questions,
+      };
+      setCached(cacheKey, nextPayload, 1000 * 60 * 60 * 24);
+      return nextPayload;
+    });
+    if (!payload) {
       sendApiError(res, 502, 'The AI model returned an empty daily challenge. Please try again.', 'INVALID_MODEL_OUTPUT');
       return;
     }
-    const payload = {
-      date: today,
-      theme: parsed?.theme || 'Cross-Disciplinary Mastery',
-      questions,
-    };
-    setCached(cacheKey, payload, 1000 * 60 * 60 * 24);
     res.json({ success: true, ...payload, cached: false });
   } catch (err) {
     if (err instanceof GeminiServiceError) {
-      sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
+      sendGeminiError(res, err);
       return;
     }
     sendApiError(res, 500, 'Unable to load daily challenge.', 'DAILY_CHALLENGE_ERROR');

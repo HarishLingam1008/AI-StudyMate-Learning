@@ -3,12 +3,13 @@ export class ApiClientError extends Error {
   errorCode: string;
   quotaExhausted: boolean;
   authRequired: boolean;
+  retryAfterSeconds?: number;
 
   constructor(
     message: string,
     status: number,
     errorCode = 'API_ERROR',
-    opts?: { quotaExhausted?: boolean; authRequired?: boolean }
+    opts?: { quotaExhausted?: boolean; authRequired?: boolean; retryAfterSeconds?: number }
   ) {
     super(message);
     this.name = 'ApiClientError';
@@ -16,6 +17,7 @@ export class ApiClientError extends Error {
     this.errorCode = errorCode;
     this.quotaExhausted = Boolean(opts?.quotaExhausted);
     this.authRequired = Boolean(opts?.authRequired);
+    this.retryAfterSeconds = opts?.retryAfterSeconds;
   }
 }
 
@@ -97,9 +99,11 @@ export async function postJson<T extends Record<string, unknown>>(
       bodyPreview: rawText.slice(0, 160).replace(/\s+/g, ' '),
     });
     const mapped = messageForNonJsonStatus(resp.status);
+    const retryAfter = Number(resp.headers.get('retry-after'));
     throw new ApiClientError(mapped.message, resp.status, mapped.errorCode, {
-      quotaExhausted: resp.status === 429,
+      quotaExhausted: false,
       authRequired: resp.status === 401,
+      retryAfterSeconds: Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter) : undefined,
     });
   }
 
@@ -126,10 +130,16 @@ export async function postJson<T extends Record<string, unknown>>(
         ? data.error
         : messageForNonJsonStatus(resp.status).message;
     const errorCode = typeof data.error_code === 'string' ? data.error_code : 'API_ERROR';
-    console.error('[API Error]', { endpoint, status: resp.status, errorCode });
+    const headerRetry = Number(resp.headers.get('retry-after'));
+    const bodyRetry = typeof data.retryAfterSeconds === 'number' ? data.retryAfterSeconds : undefined;
+    const retryAfterSeconds =
+      bodyRetry ?? (Number.isFinite(headerRetry) && headerRetry > 0 ? Math.ceil(headerRetry) : undefined);
+    const isQuota = Boolean(data.quotaExhausted) || errorCode === 'QUOTA_EXHAUSTED';
+    console.error('[API Error]', { endpoint, status: resp.status, errorCode, quotaExhausted: isQuota });
     throw new ApiClientError(serverMsg, resp.status, errorCode, {
-      quotaExhausted: Boolean(data.quotaExhausted) || errorCode === 'QUOTA_EXHAUSTED' || resp.status === 429,
+      quotaExhausted: isQuota,
       authRequired: Boolean(data.authRequired) || resp.status === 401,
+      retryAfterSeconds,
     });
   }
 

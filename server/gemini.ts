@@ -20,18 +20,21 @@ export class GeminiServiceError extends Error {
   status: number;
   errorCode: GeminiErrorCode;
   quotaExhausted: boolean;
+  retryAfterSeconds?: number;
 
   constructor(
     message: string,
     status = 500,
     errorCode: GeminiErrorCode = 'INTERNAL_SERVER_ERROR',
-    quotaExhausted = false
+    quotaExhausted = false,
+    retryAfterSeconds?: number
   ) {
     super(message);
     this.name = 'GeminiServiceError';
     this.status = status;
     this.errorCode = errorCode;
     this.quotaExhausted = quotaExhausted;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -39,7 +42,7 @@ export function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new GeminiServiceError(
-      'GEMINI_API_KEY is not configured in Settings > Secrets.',
+      'GEMINI_API_KEY is not configured in the server environment variables.',
       503,
       'MISSING_API_KEY',
       false
@@ -56,19 +59,56 @@ export function getGeminiClient(): GoogleGenAI {
 
 function extractErrorStatus(err: unknown): number | undefined {
   if (!err || typeof err !== 'object') return undefined;
-  const candidate = err as { status?: unknown; statusCode?: unknown; code?: unknown };
+  const candidate = err as { status?: unknown; statusCode?: unknown; code?: unknown; error?: { code?: unknown } };
   if (typeof candidate.status === 'number') return candidate.status;
   if (typeof candidate.statusCode === 'number') return candidate.statusCode;
   if (typeof candidate.code === 'number') return candidate.code;
+  if (typeof candidate.error?.code === 'number') return candidate.error.code;
+  return undefined;
+}
+
+function extractErrorDetailsText(err: unknown): string {
+  const parts: string[] = [];
+  if (err instanceof Error && err.message) parts.push(err.message);
+  else parts.push(String(err));
+  if (err && typeof err === 'object') {
+    const obj = err as { status?: unknown; error?: unknown; details?: unknown };
+    if (typeof obj.status === 'string') parts.push(obj.status);
+    if (obj.error) {
+      try { parts.push(JSON.stringify(obj.error)); } catch { /* ignore */ }
+    }
+    if (obj.details) {
+      try { parts.push(JSON.stringify(obj.details)); } catch { /* ignore */ }
+    }
+  }
+  return parts.join(' ').toLowerCase();
+}
+
+function extractRetryAfterSeconds(err: unknown): number | undefined {
+  if (err && typeof err === 'object') {
+    const headers = (err as { headers?: { get?: (k: string) => string | null } }).headers;
+    const headerVal = typeof headers?.get === 'function' ? headers.get('retry-after') : null;
+    if (headerVal) {
+      const parsed = Number(headerVal);
+      if (Number.isFinite(parsed) && parsed > 0) return Math.min(60, Math.ceil(parsed));
+    }
+  }
+  const text = extractErrorDetailsText(err);
+  const match = text.match(/retry\s*(?:in|after|delay)?[^0-9]{0,12}(\d+(?:\.\d+)?)\s*s/);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.min(60, Math.ceil(parsed));
+  }
   return undefined;
 }
 
 function isQuotaError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = extractErrorDetailsText(err);
   return (
     msg.includes('resource_exhausted') ||
     msg.includes('exceeded your current quota') ||
     msg.includes('quota exceeded') ||
+    msg.includes('limit: 0') ||
     msg.includes('quota') ||
     msg.includes('billing')
   );
@@ -76,7 +116,7 @@ function isQuotaError(err: unknown): boolean {
 
 function isRateLimitError(err: unknown): boolean {
   const status = extractErrorStatus(err);
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = extractErrorDetailsText(err);
   return (
     (status === 429 || /\b429\b/.test(msg) || msg.includes('rate limit') || msg.includes('too many requests')) &&
     !isQuotaError(err)
@@ -85,7 +125,7 @@ function isRateLimitError(err: unknown): boolean {
 
 function isTransientError(err: unknown): boolean {
   const status = extractErrorStatus(err);
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const msg = extractErrorDetailsText(err);
   return (
     status === 500 ||
     status === 502 ||
@@ -105,23 +145,26 @@ function isTransientError(err: unknown): boolean {
 function classifyGeminiError(err: unknown): GeminiServiceError {
   if (err instanceof GeminiServiceError) return err;
   const status = extractErrorStatus(err);
-  const rawMsg = err instanceof Error ? err.message : String(err);
-  const lower = rawMsg.toLowerCase();
+  const lower = extractErrorDetailsText(err);
+  const retryAfterSeconds = extractRetryAfterSeconds(err);
 
   if (isQuotaError(err)) {
     return new GeminiServiceError(
-      'Gemini API quota has been exhausted for the current API key. Please check your billing plan in Settings > Secrets or retry later.',
+      'Gemini API quota has been exhausted for the current API key. Check your billing/quota limits or retry after quota resets.',
       429,
       'QUOTA_EXHAUSTED',
-      true
+      true,
+      retryAfterSeconds ?? 60
     );
   }
   if (isRateLimitError(err)) {
+    const waitHint = retryAfterSeconds ? `${retryAfterSeconds} seconds` : 'a few seconds';
     return new GeminiServiceError(
-      'Rate limit exceeded for AI requests. Please wait a few seconds and try again.',
+      `Temporary AI rate limit reached. Please wait ${waitHint} and try again.`,
       429,
       'RATE_LIMIT_EXCEEDED',
-      false
+      false,
+      retryAfterSeconds ?? 10
     );
   }
   if (
@@ -134,7 +177,7 @@ function classifyGeminiError(err: unknown): GeminiServiceError {
     /\b(401|403)\b/.test(lower)
   ) {
     return new GeminiServiceError(
-      'Gemini API key is invalid or unauthorized. Please verify it in Settings > Secrets.',
+      'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in your server environment variables.',
       401,
       'INVALID_API_KEY',
       false
@@ -185,17 +228,30 @@ function classifyGeminiError(err: unknown): GeminiServiceError {
 }
 
 export async function withGeminiRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  const safeMaxRetries = Math.min(Math.max(0, maxRetries), 2);
   let attempt = 0;
+  let rateLimitRetried = false;
   let lastError: unknown;
-  while (attempt <= maxRetries) {
+  while (attempt <= safeMaxRetries) {
     try {
       return await fn();
     } catch (err) {
       lastError = err;
+      // Never retry quota exhaustion
       if (isQuotaError(err)) {
         throw classifyGeminiError(err);
       }
-      if (!isTransientError(err) || attempt === maxRetries) {
+      // Retry temporary 429 rate limits at most once with a bounded delay
+      if (isRateLimitError(err)) {
+        if (rateLimitRetried || attempt === safeMaxRetries) break;
+        rateLimitRetried = true;
+        const hintedMs = (extractRetryAfterSeconds(err) ?? 1) * 1000;
+        const delayMs = Math.min(2500, Math.max(800, hintedMs)) + Math.floor(Math.random() * 250);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        attempt += 1;
+        continue;
+      }
+      if (!isTransientError(err) || attempt === safeMaxRetries) {
         break;
       }
       const delayMs = 600 * Math.pow(2, attempt) + Math.floor(Math.random() * 250);
@@ -220,9 +276,22 @@ export function safeParseJson<T>(rawText: string | undefined, fallback: T): T {
   }
 }
 
-// Simple bounded in-memory LRU cache to prevent duplicate Gemini API requests
+// Simple bounded in-memory LRU cache and in-flight deduplicator to prevent duplicate Gemini API requests
 const responseCache = new Map<string, { value: unknown; expiresAt: number }>();
+const inFlightRequests = new Map<string, Promise<unknown>>();
 const MAX_CACHE_ENTRIES = 250;
+
+export function runDeduplicated<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const existing = inFlightRequests.get(key);
+  if (existing) {
+    return existing as Promise<T>;
+  }
+  const promise = fn().finally(() => {
+    inFlightRequests.delete(key);
+  });
+  inFlightRequests.set(key, promise);
+  return promise;
+}
 
 export function makeCacheKey(prefix: string, payload: unknown): string {
   const hash = crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
