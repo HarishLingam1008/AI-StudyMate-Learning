@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   Download,
+  FileDown,
   FileText,
   Layers,
   Lock,
@@ -16,6 +17,7 @@ import {
 import React, { useEffect, useRef, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { ApiClientError, postJson } from '../../lib/apiClient';
+import { exportSummariesToPdf } from '../../lib/pdfExporter';
 import { formatBytes, processPdfFile, type PdfProgress } from '../../lib/pdfProcessor';
 import {
   SUMMARY_MODES,
@@ -60,6 +62,7 @@ export const LibraryView: React.FC = () => {
   const [summaryWarning, setSummaryWarning] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [generatingCards, setGeneratingCards] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState<'single' | 'all' | null>(null);
 
   // Q&A state
   const [question, setQuestion] = useState('');
@@ -315,6 +318,21 @@ export const LibraryView: React.FC = () => {
     a.download = `${activeDoc.title.replace(/[^a-zA-Z0-9]+/g, '_')}_${activeSummary.mode.replace(/\s+/g, '_')}.md`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportPdf = async (scope: 'single' | 'all') => {
+    if (!activeDoc) return;
+    const list = scope === 'all' ? activeDoc.summaries : activeSummary ? [activeSummary] : [];
+    if (!list.length) return;
+    setExportingPdf(scope);
+    try {
+      const { fileName, pageCount } = await exportSummariesToPdf(activeDoc, list);
+      showToast(`Exported ${fileName} (${pageCount} page${pageCount === 1 ? '' : 's'}).`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'PDF export failed. Please try again.');
+    } finally {
+      setExportingPdf(null);
+    }
   };
 
   const handleCreateFlashcardsFromDoc = async () => {
@@ -648,7 +666,35 @@ export const LibraryView: React.FC = () => {
                           {activeSummary.cached ? ' · Cached' : ''}
                           {activeSummary.fallbackUsed ? ' · Extractive fallback' : ''}
                         </p>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            disabled={exportingPdf !== null}
+                            onClick={() => void handleExportPdf('single')}
+                            className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {exportingPdf === 'single' ? (
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <FileDown className="h-3.5 w-3.5" />
+                            )}
+                            {exportingPdf === 'single' ? 'Exporting…' : 'Export PDF'}
+                          </button>
+                          {activeDoc.summaries.length > 1 && (
+                            <button
+                              disabled={exportingPdf !== null}
+                              onClick={() => void handleExportPdf('all')}
+                              className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-60 dark:border-blue-900/60 dark:bg-blue-950/40 dark:text-blue-300 dark:hover:bg-blue-950/70 whitespace-nowrap"
+                            >
+                              {exportingPdf === 'all' ? (
+                                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <FileDown className="h-3.5 w-3.5" />
+                              )}
+                              {exportingPdf === 'all'
+                                ? 'Building…'
+                                : `Export All (${activeDoc.summaries.length})`}
+                            </button>
+                          )}
                           <button
                             onClick={() => void handleCopySummary()}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -661,7 +707,7 @@ export const LibraryView: React.FC = () => {
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                           >
                             <Download className="h-3.5 w-3.5" />
-                            Download
+                            MD
                           </button>
                           <button
                             onClick={() => window.print()}
