@@ -54,6 +54,15 @@ export function getGeminiClient(): GoogleGenAI {
   return cachedClient;
 }
 
+function extractErrorStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const candidate = err as { status?: unknown; statusCode?: unknown; code?: unknown };
+  if (typeof candidate.status === 'number') return candidate.status;
+  if (typeof candidate.statusCode === 'number') return candidate.statusCode;
+  if (typeof candidate.code === 'number') return candidate.code;
+  return undefined;
+}
+
 function isQuotaError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
@@ -66,15 +75,23 @@ function isQuotaError(err: unknown): boolean {
 }
 
 function isRateLimitError(err: unknown): boolean {
+  const status = extractErrorStatus(err);
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
-  return (msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')) && !isQuotaError(err);
+  return (
+    (status === 429 || /\b429\b/.test(msg) || msg.includes('rate limit') || msg.includes('too many requests')) &&
+    !isQuotaError(err)
+  );
 }
 
 function isTransientError(err: unknown): boolean {
+  const status = extractErrorStatus(err);
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
-    msg.includes('503') ||
-    msg.includes('500') ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    /\b(500|502|503|504)\b/.test(msg) ||
     msg.includes('unavailable') ||
     msg.includes('overloaded') ||
     msg.includes('deadline') ||
@@ -87,6 +104,7 @@ function isTransientError(err: unknown): boolean {
 
 function classifyGeminiError(err: unknown): GeminiServiceError {
   if (err instanceof GeminiServiceError) return err;
+  const status = extractErrorStatus(err);
   const rawMsg = err instanceof Error ? err.message : String(err);
   const lower = rawMsg.toLowerCase();
 
@@ -107,12 +125,13 @@ function classifyGeminiError(err: unknown): GeminiServiceError {
     );
   }
   if (
+    status === 401 ||
+    status === 403 ||
     lower.includes('api_key_invalid') ||
     lower.includes('invalid api key') ||
     lower.includes('api key not valid') ||
     lower.includes('permission_denied') ||
-    lower.includes('401') ||
-    lower.includes('403')
+    /\b(401|403)\b/.test(lower)
   ) {
     return new GeminiServiceError(
       'Gemini API key is invalid or unauthorized. Please verify it in Settings > Secrets.',
@@ -121,7 +140,12 @@ function classifyGeminiError(err: unknown): GeminiServiceError {
       false
     );
   }
-  if (lower.includes('not_found') || lower.includes('model') && lower.includes('not found') || lower.includes('404')) {
+  if (
+    status === 404 ||
+    lower.includes('not_found') ||
+    (lower.includes('model') && lower.includes('not found')) ||
+    /\b404\b/.test(lower)
+  ) {
     return new GeminiServiceError(
       'The configured AI model is currently unavailable. Please try again later.',
       503,
@@ -144,7 +168,7 @@ function classifyGeminiError(err: unknown): GeminiServiceError {
       false
     );
   }
-  if (lower.includes('503') || lower.includes('unavailable') || lower.includes('overloaded')) {
+  if (status === 503 || status === 504 || /\b(503|504)\b/.test(lower) || lower.includes('unavailable') || lower.includes('overloaded')) {
     return new GeminiServiceError(
       'The AI service is temporarily unavailable or busy. Please retry in a moment.',
       503,

@@ -24,8 +24,26 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 
-// Ensure every /api/* response declares application/json explicitly
-app.use('/api', (_req, res, next) => {
+const allowedOrigins = new Set<string>(
+  [process.env.APP_URL, ...(process.env.ALLOWED_ORIGINS || '').split(',')]
+    .map((v) => (v || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
+
+// Ensure every /api/* response declares application/json explicitly and supports safe configured CORS
+app.use('/api', (req, res, next) => {
+  const origin = (req.headers.origin || '').replace(/\/+$/, '');
+  if (origin && allowedOrigins.has(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    res.setHeader('Access-Control-Max-Age', '86400');
+  }
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   next();
 });
@@ -88,7 +106,7 @@ async function verifyFirebaseBearerToken(req: Request): Promise<{ uid: string; e
 const chunkSchema = z.object({
   id: z.string().max(128),
   page: z.number().int().min(1).max(5000),
-  text: z.string().min(1).max(12000),
+  text: z.string().trim().min(1).max(12000),
   embedding: z.array(z.number()).max(4096).optional(),
 });
 
@@ -109,13 +127,16 @@ const SUMMARY_MODES = [
 
 const LANGUAGES = ['English', 'Tamil', 'Simple English'] as const;
 
-// Health check
+// Health check (safe diagnostics — never exposes secrets)
 app.get('/api/health', (_req, res) => {
   res.json({
     success: true,
     ok: true,
+    mode: process.env.NODE_ENV === 'production' ? 'production' : 'development',
     model: TEXT_MODEL,
     embeddingModel: EMBEDDING_MODEL,
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    firebaseConfigured: Boolean(firebaseApiKey),
   });
 });
 
@@ -344,18 +365,28 @@ app.post('/api/summarize', async (req, res) => {
     });
   } catch (err) {
     if (err instanceof GeminiServiceError && err.quotaExhausted) {
-      const parsedChunks = Array.isArray(req.body?.chunks) ? req.body.chunks : [];
+      const rawChunks = Array.isArray(req.body?.chunks) ? (req.body.chunks as unknown[]) : [];
+      const parsedChunks: Array<{ id: string; page: number; text: string }> = rawChunks
+        .filter(
+          (c): c is { id?: string; page: number; text: string } =>
+            Boolean(c) &&
+            typeof c === 'object' &&
+            typeof (c as { page?: unknown }).page === 'number' &&
+            typeof (c as { text?: unknown }).text === 'string'
+        )
+        .map((c, idx) => ({ id: typeof c.id === 'string' ? c.id : `c-${idx}`, page: c.page, text: c.text }));
       const fallbackText = buildExtractiveFallbackSummary(
         parsedChunks,
         String(req.body?.mode || 'Summary'),
         String(req.body?.language || 'English')
       );
+      const sourcePages: number[] = Array.from(new Set(parsedChunks.map((c) => c.page))).sort((a, b) => a - b);
       res.status(200).json({
         success: true,
         document_id: typeof req.body?.document_id === 'string' ? req.body.document_id : '',
         summary: fallbackText,
         content: fallbackText,
-        sourcePages: Array.from(new Set(parsedChunks.map((c: { page: number }) => c.page).filter(Boolean))),
+        sourcePages,
         cached: false,
         fallbackUsed: true,
         error_code: 'QUOTA_EXHAUSTED',
@@ -473,6 +504,10 @@ app.post('/api/qa', async (req, res) => {
     );
 
     const answer = (interaction.output_text || '').trim();
+    if (!answer) {
+      sendApiError(res, 502, 'The AI model returned an empty answer. Please try again.', 'EMPTY_QA_RESPONSE');
+      return;
+    }
     const sources = topChunks.slice(0, 4).map((c) => ({
       docTitle,
       page: c.page,
@@ -567,8 +602,12 @@ app.post('/api/quiz/generate', async (req, res) => {
       })
     );
 
-    const questions = safeParseJson<unknown[]>(interaction.output_text, []);
-    res.json({ success: true, questions: Array.isArray(questions) ? questions.slice(0, count) : [] });
+    const questions = safeParseJson<unknown[] | null>(interaction.output_text, null);
+    if (!Array.isArray(questions) || questions.length === 0) {
+      sendApiError(res, 502, 'The AI model returned an invalid quiz format. Please try again.', 'INVALID_MODEL_OUTPUT');
+      return;
+    }
+    res.json({ success: true, questions: questions.slice(0, count) });
   } catch (err) {
     if (err instanceof GeminiServiceError) {
       sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
@@ -630,12 +669,16 @@ app.post('/api/flashcards/generate', async (req, res) => {
       })
     );
 
-    const cards = safeParseJson<Array<{ front: string; back: string; hint?: string }>>(
+    const cards = safeParseJson<Array<{ front: string; back: string; hint?: string }> | null>(
       interaction.output_text,
-      []
+      null
     );
-    if (cards.length > 0) setCached(cacheKey, cards);
-    res.json({ success: true, cards: Array.isArray(cards) ? cards.slice(0, count) : [], cached: false });
+    if (!Array.isArray(cards) || cards.length === 0) {
+      sendApiError(res, 502, 'The AI model returned an invalid flashcard format. Please try again.', 'INVALID_MODEL_OUTPUT');
+      return;
+    }
+    setCached(cacheKey, cards);
+    res.json({ success: true, cards: cards.slice(0, count), cached: false });
   } catch (err) {
     if (err instanceof GeminiServiceError) {
       sendApiError(res, err.status, err.message, err.errorCode, { quotaExhausted: err.quotaExhausted });
@@ -694,11 +737,16 @@ app.post('/api/daily-challenge', async (_req, res) => {
       })
     );
 
-    const parsed = safeParseJson<{ theme?: string; questions?: unknown[] }>(interaction.output_text, {});
+    const parsed = safeParseJson<{ theme?: string; questions?: unknown[] } | null>(interaction.output_text, null);
+    const questions = parsed && Array.isArray(parsed.questions) ? parsed.questions : [];
+    if (!questions.length) {
+      sendApiError(res, 502, 'The AI model returned an empty daily challenge. Please try again.', 'INVALID_MODEL_OUTPUT');
+      return;
+    }
     const payload = {
       date: today,
-      theme: parsed.theme || 'Cross-Disciplinary Mastery',
-      questions: Array.isArray(parsed.questions) ? parsed.questions : [],
+      theme: parsed?.theme || 'Cross-Disciplinary Mastery',
+      questions,
     };
     setCached(cacheKey, payload, 1000 * 60 * 60 * 24);
     res.json({ success: true, ...payload, cached: false });
@@ -711,8 +759,31 @@ app.post('/api/daily-challenge', async (_req, res) => {
   }
 });
 
-// Explicit JSON 404 handler for any unmatched /api/* route (prevents SPA HTML fallback!)
-app.all('/api/*', (req, res) => {
+const ALLOWED_API_METHODS: Record<string, string[]> = {
+  '/api/health': ['GET'],
+  '/api/ocr': ['POST'],
+  '/api/embed': ['POST'],
+  '/api/summarize': ['POST'],
+  '/api/qa': ['POST'],
+  '/api/quiz/generate': ['POST'],
+  '/api/flashcards/generate': ['POST'],
+  '/api/daily-challenge': ['POST'],
+};
+
+// Explicit JSON 405/404 handler for /api and any unmatched /api/* route (prevents SPA HTML fallback!)
+app.use('/api', (req, res) => {
+  const cleanPath = (req.originalUrl.split('?')[0] || '').replace(/\/+$/, '');
+  const allowed = ALLOWED_API_METHODS[cleanPath];
+  if (allowed && !allowed.includes(req.method)) {
+    res.setHeader('Allow', allowed.join(', '));
+    sendApiError(
+      res,
+      405,
+      `Method ${req.method} is not allowed on ${cleanPath}. Use ${allowed.join(', ')}.`,
+      'METHOD_NOT_ALLOWED'
+    );
+    return;
+  }
   sendApiError(
     res,
     404,
@@ -721,17 +792,24 @@ app.all('/api/*', (req, res) => {
   );
 });
 
-// Global Express JSON error handler (prevents HTML pages for 400 malformed JSON, 413 oversized payload, or 500)
+// Global Express JSON error handler (prevents HTML pages for 400 malformed JSON, 413 oversized payload, 415 charset/encoding, or 500)
 app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   if (res.headersSent) return;
-  const isApi = req.originalUrl.startsWith('/api');
+  const isApi = /^\/api(?:\/|\?|$)/.test(req.originalUrl);
   if (!isApi) {
     res.status(500).send('Internal server error.');
     return;
   }
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   const errObj = err as { type?: string; status?: number; statusCode?: number; message?: string };
-  if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+  const rawStatus =
+    typeof errObj?.status === 'number'
+      ? errObj.status
+      : typeof errObj?.statusCode === 'number'
+        ? errObj.statusCode
+        : 500;
+
+  if (errObj?.type === 'entity.too.large' || rawStatus === 413) {
     sendApiError(
       res,
       413,
@@ -740,16 +818,28 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     );
     return;
   }
-  if (errObj?.type === 'entity.parse.failed' || (err instanceof SyntaxError && errObj?.status === 400)) {
+  if (errObj?.type === 'entity.parse.failed' || (err instanceof SyntaxError && rawStatus === 400)) {
     sendApiError(res, 400, 'Invalid JSON in request body.', 'INVALID_JSON');
     return;
   }
-  const status = typeof errObj?.status === 'number' && errObj.status >= 400 ? errObj.status : 500;
+  if (errObj?.type === 'charset.unsupported' || errObj?.type === 'encoding.unsupported' || rawStatus === 415) {
+    sendApiError(res, 415, 'Unsupported Content-Type encoding or charset. Send UTF-8 JSON.', 'UNSUPPORTED_MEDIA_TYPE');
+    return;
+  }
+  if (rawStatus >= 500) {
+    console.error('[API Unhandled Error]', {
+      method: req.method,
+      path: req.originalUrl.split('?')[0],
+      status: rawStatus,
+      type: errObj?.type || 'unknown',
+    });
+  }
+  const status = rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
   sendApiError(
     res,
     status,
-    status === 500 ? 'Internal server error.' : errObj?.message || 'Request failed.',
-    status === 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR'
+    status >= 500 ? 'Internal server error.' : errObj?.message || 'Request failed.',
+    status >= 500 ? 'INTERNAL_SERVER_ERROR' : 'REQUEST_ERROR'
   );
 });
 
@@ -768,8 +858,8 @@ async function startServer() {
               return null;
             }
             const next = code
-              .replace(
-                'transport.connect(createHMRHandler(handleMessage));',
+              .replaceAll(
+                'await wsTransport.connect(handlers);',
                 '/* HMR WebSocket disabled in proxied dev environment */'
               )
               .replace('await wsTransport.disconnect();', '/* noop */')

@@ -24,6 +24,12 @@ function formatAuthError(err: unknown): string {
   if (msg.includes('auth/popup-closed-by-user')) {
     return 'Sign-in window was closed before finishing.';
   }
+  if (msg.includes('auth/popup-blocked')) {
+    return 'Your browser blocked the sign-in popup. Allow popups for this site or use Email/Password sign-in.';
+  }
+  if (msg.includes('auth/unauthorized-domain')) {
+    return 'This deployed domain is not yet authorized in Firebase Console (Authentication → Settings → Authorized domains).';
+  }
   return 'Authentication failed. Please check your connection and try again.';
 }
 

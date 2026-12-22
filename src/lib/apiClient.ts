@@ -26,7 +26,10 @@ function messageForNonJsonStatus(status: number): { message: string; errorCode: 
     case 401:
       return { message: 'Please sign in to perform this action.', errorCode: 'UNAUTHORIZED' };
     case 404:
-      return { message: 'The requested API endpoint could not be found. Please refresh the app.', errorCode: 'NOT_FOUND' };
+      return {
+        message: 'The requested API endpoint could not be found. Ensure the backend server is deployed and running, then refresh the app.',
+        errorCode: 'NOT_FOUND',
+      };
     case 413:
       return { message: 'The document payload is too large for the server. Try a smaller PDF or fewer pages.', errorCode: 'PAYLOAD_TOO_LARGE' };
     case 429:
@@ -45,14 +48,22 @@ function messageForNonJsonStatus(status: number): { message: string; errorCode: 
   }
 }
 
+function resolveApiUrl(endpoint: string): string {
+  if (/^https?:\/\//i.test(endpoint)) return endpoint;
+  const configuredBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const normalizedPath = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  return configuredBase ? `${configuredBase}${normalizedPath}` : normalizedPath;
+}
+
 export async function postJson<T extends Record<string, unknown>>(
   endpoint: string,
   body?: unknown,
   options?: { headers?: Record<string, string>; signal?: AbortSignal }
 ): Promise<T> {
+  const targetUrl = resolveApiUrl(endpoint);
   let resp: Response;
   try {
-    resp = await fetch(endpoint, {
+    resp = await fetch(targetUrl, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
